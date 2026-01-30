@@ -1,0 +1,48 @@
+[mysqld]
+# ERPNext Recommended MySQL/MariaDB Configuration
+
+# Character Set
+character-set-client-handshake = FALSE
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+
+# InnoDB Settings
+innodb_buffer_pool_size = 1G
+innodb_log_file_size = 256M
+innodb_log_buffer_size = 64M
+innodb_file_per_table = 1
+innodb_flush_log_at_trx_commit = 1
+innodb_flush_method = O_DIRECT
+
+# Connection Settings
+max_connections = 200
+max_allowed_packet = 64M
+wait_timeout = 600
+interactive_timeout = 600
+connect_timeout = 60
+
+# Query Cache Settings
+query_cache_type = 0
+query_cache_size = 0
+
+# Temp Table Settings
+tmp_table_size = 64M
+max_heap_table_size = 64M
+
+# Logging
+slow_query_log = 1
+slow_query_log_file = /var/lib/mysql/mariadb-slow.log
+long_query_time = 2
+log_queries_not_using_indexes = 1
+
+# Binary Logging (for replication/point-in-time recovery)
+# Uncomment for production
+# log_bin = /var/lib/mysql/mysql-bin
+# binlog_format = ROW
+# expire_logs_days = 7
+
+[mysql]
+default-character-set = utf8mb4
+
+[client]
+default-character-set = utf8mb4

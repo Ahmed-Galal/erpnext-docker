@@ -1,0 +1,255 @@
+x-common-env: &common-env
+  DB_HOST: db
+  DB_PORT: "3306"
+  REDIS_CACHE: redis://redis-cache:6379
+  REDIS_QUEUE: redis://redis-queue:6379
+  REDIS_SOCKETIO: redis://redis-socketio:6379
+  SOCKETIO_PORT: "9000"
+
+x-backend-defaults: &backend-defaults
+  image: frappe/erpnext:${ERPNEXT_VERSION:-v15}
+  depends_on:
+    configurator:
+      condition: service_completed_successfully
+  environment:
+    <<: *common-env
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+
+services:
+  # Configuration service - runs once to set up common_site_config.json
+  configurator:
+    image: frappe/erpnext:${ERPNEXT_VERSION:-v15}
+    command:
+      - bash
+      - -c
+      - >
+        ls -1 apps > sites/apps.txt; bench set-config -g db_host $$DB_HOST; bench set-config -g db_port $$DB_PORT; bench set-config -g redis_cache "redis://$$REDIS_CACHE"; bench set-config -g redis_queue "redis://$$REDIS_QUEUE"; bench set-config -g redis_socketio "redis://$$REDIS_SOCKETIO"; bench set-config -g socketio_port $$SOCKETIO_PORT;
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      REDIS_SOCKETIO: redis-socketio:6379
+      SOCKETIO_PORT: "9000"
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+      redis-socketio:
+        condition: service_started
+
+  # Auto Site Creation - runs once to create site if it doesn't exist
+  create-site:
+    image: frappe/erpnext:${ERPNEXT_VERSION:-v15}
+    command:
+      - bash
+      - -c
+      - |
+        echo "🔍 Checking if site $$SITE_NAME exists..."
+        if [ -d "/home/frappe/frappe-bench/sites/$$SITE_NAME" ]; then
+          echo "✅ Site $$SITE_NAME already exists. Skipping creation."
+          echo "🔧 Running migrations..."
+          bench --site $$SITE_NAME migrate || true
+        elif [ "$$AUTO_CREATE_SITE" = "true" ]; then
+          echo "🚀 Creating new site: $$SITE_NAME"
+          bench new-site $$SITE_NAME \
+            --admin-password $$ADMIN_PASSWORD \
+            --db-root-password $$MYSQL_ROOT_PASSWORD \
+            --no-mariadb-socket \
+            --install-app erpnext
+          bench --site $$SITE_NAME set-config host_name "http://$$SITE_NAME"
+          bench setup add-domain $$SITE_NAME --site $$SITE_NAME || true
+          echo "✅ Site created successfully!"
+        else
+          echo "⏭️ AUTO_CREATE_SITE is false. Skipping site creation."
+          echo "   You can create site manually or restore from backup."
+        fi
+        echo "✅ Setup complete!"
+    environment:
+      SITE_NAME: ${SITE_NAME:-mysite.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-admin}
+      AUTO_CREATE_SITE: ${AUTO_CREATE_SITE:-true}
+      INSTALL_APPS: ${INSTALL_APPS:-erpnext}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+
+  # Nginx Frontend Reverse Proxy
+  frontend:
+    image: frappe/erpnext:${ERPNEXT_VERSION:-v15}
+    command:
+      - nginx-entrypoint.sh
+    environment:
+      BACKEND: backend:8000
+      FRAPPE_SITE_NAME_HEADER: ${FRAPPE_SITE_NAME_HEADER:-$$host}
+      SOCKETIO: websocket:9000
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      PROXY_READ_TIMEOUT: 120
+      CLIENT_MAX_BODY_SIZE: 50m
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_started
+      websocket:
+        condition: service_started
+      create-site:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Gunicorn Backend Application Server
+  backend:
+    <<: *backend-defaults
+    command:
+      - /home/frappe/frappe-bench/env/bin/gunicorn
+      - --chdir=/home/frappe/frappe-bench/sites
+      - --bind=0.0.0.0:8000
+      - --threads=4
+      - --workers=2
+      - --worker-class=gthread
+      - --worker-tmp-dir=/dev/shm
+      - --timeout=120
+      - --preload
+      - frappe.app:application
+    restart: unless-stopped
+
+  # Socket.IO Real-time Server
+  websocket:
+    <<: *backend-defaults
+    command:
+      - node
+      - /home/frappe/frappe-bench/apps/frappe/socketio.js
+    extra_hosts:
+      - "localhost:host-gateway"
+    restart: unless-stopped
+
+  # Background Job Scheduler
+  scheduler:
+    <<: *backend-defaults
+    command:
+      - bench
+      - schedule
+    restart: unless-stopped
+
+  # Default Queue Worker
+  queue-default:
+    <<: *backend-defaults
+    command:
+      - bench
+      - worker
+      - --queue
+      - default
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+
+  # Short Queue Worker (quick tasks)
+  queue-short:
+    <<: *backend-defaults
+    command:
+      - bench
+      - worker
+      - --queue
+      - short
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+
+  # Long Queue Worker (heavy jobs)
+  queue-long:
+    <<: *backend-defaults
+    command:
+      - bench
+      - worker
+      - --queue
+      - long
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+
+  # MariaDB Database
+  db:
+    image: mariadb:10.11
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --skip-innodb-read-only-compressed
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-admin}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-frappe}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./configs/mariadb/conf.d:/etc/mysql/conf.d:ro
+    healthcheck:
+      test: [ "CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-admin}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+
+  # Redis for Caching
+  redis-cache:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-cache-data:/data
+    restart: unless-stopped
+
+  # Redis for Background Jobs Queue
+  redis-queue:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-queue-data:/data
+    restart: unless-stopped
+
+  # Redis for Socket.IO
+  redis-socketio:
+    image: redis:7-alpine
+    command: redis-server
+    volumes:
+      - redis-socketio-data:/data
+    restart: unless-stopped
+
+volumes:
+  # ERPNext Sites - Contains site data, configs, and backups
+  sites:
+
+  # Application Logs
+  logs:
+
+  # MariaDB Database Data
+  db-data:
+
+  # Redis Cache Data
+  redis-cache-data:
+
+  # Redis Queue Data
+  redis-queue-data:
+
+  # Redis Socket.IO Data
+  redis-socketio-data:
+
+
+networks:
+  default:
+    name: erpnext-network
+    driver: bridge
